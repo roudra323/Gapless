@@ -105,3 +105,15 @@ These are rules. If one blocks you, raise it. Don't work around it.
 - Comments explain **why**, not what. Link the doc section for non-obvious invariants (`// see docs/03 "Atomic progress"`).
 - TSDoc on exported functions in `packages/*`.
 - `TODO` comments must reference an issue or a roadmap phase: `// TODO(phase-6): ...`.
+
+The docs are part of the code: a change that affects behavior covered by a doc updates that doc in the same commit.
+
+- Env vars → `docs/02` (config table) and `.env.example`
+- Commands and scripts → `CLAUDE.md` (Commands) and the relevant package README
+- Repo layout, schema, endpoints, ports → `docs/02`
+- Dependencies and tool versions → `docs/04`
+- Docker, Compose, Helm, Terraform → `docs/07`
+- CI workflows and jobs → `docs/08`
+- Metrics, alerts, dashboards, logs → `docs/09`
+- Phase completed → the "Current status" line in `docs/01` and the status line in the root README
+- Dashboard or alert changes that show in the README images → `docs/images/`

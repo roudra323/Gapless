@@ -2,11 +2,63 @@
 
 [![CI](https://github.com/roudra323/Gapless/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/roudra323/Gapless/actions/workflows/ci.yml)
 
-A resilient ERC-20 `Transfer` indexer and read API, built as a **DevOps and observability** project: Kubernetes, Helm, Terraform for AWS, GitHub Actions, Prometheus, Grafana, Alertmanager and Loki.
+**Gapless copies every token transfer from an Ethereum blockchain into a database, and never loses or repeats one, even when servers crash, networks drop, or the chain rewrites its own history.**
 
-The app is deliberately small. The engineering is the point: the indexer never loses or repeats an event, whatever fails (WebSocket drops, flaky RPC, chain reorgs, pod kills, two copies running at once), and every one of those failures is **tested in CI**, **visible on a dashboard**, and **alerted on** with a runbook.
+It is a **DevOps and observability** project. The app is deliberately small; the engineering around it is the point: Kubernetes, Terraform for AWS, CI/CD, monitoring, alerting, and tests that break the system on purpose.
 
-> **Status:** Phase 9a done. The full AWS stack (VPC, EKS, RDS, ECR, IAM/OIDC, Secrets Manager, budget) is in Terraform and is applied and destroyed on every infra PR against a local AWS emulator. Next: 9b, the real AWS run and the deploy pipeline. Roadmap: [`docs/01`](docs/01-overview-and-roadmap.md).
+![Grafana dashboard of Gapless running on a local Kubernetes cluster](docs/images/dashboard.png)
+
+_The project's Grafana dashboard, running on a local Kubernetes cluster with live traffic. The spike in the lag panel is a real outage: the database was switched off for one minute. The API returned errors during that minute, and everything recovered by itself._
+
+## At a glance
+
+- **Survives failure, with proof.** 18 chaos tests kill processes, cut connections and rewrite the chain in CI. Each recovery scenario ends by comparing the database with the chain, event by event.
+- **Runs on Kubernetes.** One Helm chart with autoscaling, health probes, network policies and non-root images. `make kind-up` builds the whole platform on a laptop.
+- **Observable.** Prometheus metrics, a Grafana dashboard, centralized logs in Loki, and 8 unit-tested alerts, each with a runbook.
+- **AWS as code.** VPC, EKS, RDS, ECR, IAM and Secrets Manager in Terraform, applied and destroyed on every infra PR against a local AWS emulator, for $0.
+- **Automated delivery checks.** 8 GitHub Actions jobs cover code, contracts, images, Kubernetes manifests and Terraform.
+
+> **Status:** Phase 9a done. The full AWS stack is in Terraform and tested against the emulator; it has not run on a real AWS account yet. Next: 9b, the real AWS run and the deploy pipeline. Roadmap: [`docs/01`](docs/01-overview-and-roadmap.md).
+
+**Contents:** [Failure demo](#watch-it-fail-and-recover) · [Architecture](#architecture) · [How it stays correct](#how-it-stays-correct) · [Observability](#observability) · [AWS](#infrastructure-as-code-aws) · [CI/CD](#cicd) · [Tech stack](#tech-stack) · [Run it](#run-it) · [Docs](#docs)
+
+## Watch it fail and recover
+
+![Animated Grafana panels: the lag grows while the database is off, then drops back when it returns](docs/images/outage-recovery.gif)
+
+_The database is switched off for one minute while transfers keep arriving. The indexer gives up its writer lock (**Leader: NO**) and the lag climbs past the alert line. When the database returns, the indexer takes the lock back, continues from its checkpoint, and the lag drops to normal. Rendered from the recorded Prometheus data._
+
+A longer outage, measured on the same local cluster:
+
+| Step          | What happened                                                                                                   |
+| ------------- | --------------------------------------------------------------------------------------------------------------- |
+| **Failure**   | Database off for 6 min 40 s. Kubernetes restarted the indexer during the outage.                                |
+| **Detection** | The critical `IndexerNoLeader` alert fired.                                                                     |
+| **Recovery**  | The indexer resumed at the block after its checkpoint and wrote all 1,078 missed transfers in one 240 ms batch. |
+| **Proof**     | `verify` compared the database with the chain: 1,959 of 1,959 transfers, 0 missing, 0 duplicates.               |
+
+![Prometheus alerts page with IndexerNoLeader firing](docs/images/alert-firing.png)
+
+That restart was a finding, not a feature: the indexer had no timeout on its database connection attempts, so it hung until the liveness probe killed it. No data was at risk, but recovery was slower than it should be. The timeout is now in place, and the `db-unreachable` chaos test covers it.
+
+### What breaks, and how it recovers
+
+Every scenario below runs in CI against a real `anvil` chain and a real Postgres (Testcontainers), through small TCP/HTTP fault proxies.
+
+| Failure                                               | Recovery                                                                    |
+| ----------------------------------------------------- | --------------------------------------------------------------------------- |
+| Process killed in the middle of a batch               | The open transaction rolls back; restart resumes from the checkpoint.       |
+| WebSocket dropped, or open but silent (stalled)       | Polling keeps indexing; the stall rule drops the socket and reconnects.     |
+| No WebSocket configured                               | Poll-only mode, same result.                                                |
+| RPC returns 429, 500 or resets                        | Retry with backoff; the batch size adapts.                                  |
+| A lagging node behind a load balancer (empty results) | The checkpoint never moves past the height the node really has.             |
+| The provider rejects a large `getLogs` range          | The range halves until it fits.                                             |
+| Chain reorg, including deeper than the rewind window  | Hash check, rewind, re-index; old rows deleted, new rows in.                |
+| Two indexers at once                                  | One holds the lock and writes; kill it and the other takes over.            |
+| Database unreachable, with no answer at all           | Connection attempts time out and repeat; it catches up from the checkpoint. |
+| `SIGTERM` during a batch                              | The batch commits or rolls back fully, exit 0 within the timeout.           |
+
+The list and the test setup: [`docs/06-testing.md`](docs/06-testing.md).
 
 ## Architecture
 
@@ -58,40 +110,48 @@ Details: [`docs/02-architecture.md`](docs/02-architecture.md).
 
 ## How it stays correct
 
-The core rule: **the checkpoint in the database is the truth, and the WebSocket is only a doorbell.** A new-block notification only wakes the indexer up; what to fetch always comes from the checkpoint, so a lost or late notification can never cause a gap. A poll timer covers the case where the doorbell is broken.
+**The checkpoint in the database is the truth, and the WebSocket is only a doorbell.** A new-block notification only wakes the indexer up; what to fetch always comes from the checkpoint. A lost or late notification can never cause a gap, and a poll timer covers a broken doorbell.
 
-Invariants ([`docs/03`](docs/03-indexer-design.md)):
+This is what happens when the process is killed in the middle of its work:
+
+```mermaid
+sequenceDiagram
+  participant C as Chain (RPC)
+  participant I as Indexer
+  participant P as PostgreSQL
+
+  I->>P: read checkpoint (block 100)
+  I->>C: get transfers for blocks 101–150
+  C-->>I: events
+  I->>P: BEGIN, insert events
+  Note over I: process killed
+  P-->>P: no COMMIT, so everything rolls back
+  Note over I: Kubernetes restarts the Pod
+  I->>P: read checkpoint (still block 100)
+  I->>C: get transfers for blocks 101–150 again
+  C-->>I: same events
+  I->>P: BEGIN, insert events, checkpoint = 150, COMMIT
+  Note over C,P: nothing lost, nothing repeated
+```
+
+The rules behind it ([`docs/03`](docs/03-indexer-design.md)):
 
 - **No gaps:** ranges are contiguous from the checkpoint; a failed range is retried, never skipped.
 - **No duplicates:** a primary key on `(chain_id, tx_hash, log_index)` plus `INSERT … ON CONFLICT DO NOTHING`.
-- **Atomic progress:** the events and the checkpoint commit in the **same transaction**, so a crash can never move the checkpoint ahead of the data.
+- **Atomic progress:** the events and the checkpoint commit in the **same transaction**.
 - **Single writer:** a Postgres advisory lock; a second indexer waits and takes over when the leader dies.
-- **Reorg-safe:** only blocks behind a confirmation depth are indexed, and a block-hash check rewinds and re-indexes when the chain changes under it.
-
-## What breaks, and how it recovers
-
-Every scenario runs in CI against a real `anvil` chain and a real Postgres (Testcontainers), through small TCP/HTTP fault proxies. Each one ends with a **parity check**: the set of events in the database equals what `eth_getLogs` returns for the whole range.
-
-| Failure                                               | Recovery                                                                |
-| ----------------------------------------------------- | ----------------------------------------------------------------------- |
-| Process killed in the middle of a batch               | The open transaction rolls back; restart resumes from the checkpoint.   |
-| WebSocket dropped, or open but silent (stalled)       | Polling keeps indexing; the stall rule drops the socket and reconnects. |
-| No WebSocket configured                               | Poll-only mode, same result.                                            |
-| RPC returns 429, 500 or resets                        | Retry with backoff; the batch size adapts.                              |
-| A lagging node behind a load balancer (empty results) | The checkpoint never moves past the height the node really has.         |
-| The provider rejects a large `getLogs` range          | The range halves until it fits.                                         |
-| Chain reorg, including deeper than the rewind window  | Hash check, rewind, re-index; old rows deleted, new rows in.            |
-| Two indexers at once                                  | One holds the lock and writes; kill it and the other takes over.        |
-| `SIGTERM` during a batch                              | The batch commits or rolls back fully, exit 0 within the timeout.       |
-
-The list and the test setup: [`docs/06-testing.md`](docs/06-testing.md).
+- **Reorg-safe:** a reorg is when the chain replaces its latest blocks. Only blocks behind a confirmation depth are indexed, and a block-hash check rewinds and re-indexes if the chain still changes under it.
 
 ## Observability
 
-- **Metrics:** Prometheus metrics for the indexer (head, processed block, lag, batches, reorgs, leader, WebSocket state, RPC calls by method and result) and the API (requests, latency, DB query time), scraped by ServiceMonitors.
-- **Alerts:** 8 PrometheusRules (`IndexerLagHigh`, `IndexerStalled`, `IndexerNoLeader`, `IndexerWsDown`, `RpcErrorRateHigh`, `ApiHighErrorRate`, `ApiLatencyHigh`, `PodRestartsHigh`), unit-tested with `promtool`, routed by Alertmanager to Discord. Each alert links to its section in [`docs/runbooks.md`](docs/runbooks.md).
-- **Dashboard:** a provisioned Grafana dashboard (indexer health, RPC, API, platform and logs rows; 20 panels).
-- **Logs:** structured JSON logs (pino) collected by Alloy into Loki, searchable in Grafana next to the metrics.
+- **Metrics:** the indexer (chain head, processed block, lag, batches, reorgs, leader, WebSocket state, RPC calls) and the API (requests, latency, database query time), scraped by Prometheus.
+- **Alerts:** 8 rules, unit-tested with `promtool` and routed by Alertmanager to Discord. Each links to its section in [`docs/runbooks.md`](docs/runbooks.md).
+- **Dashboard:** provisioned from the repo: indexer health, RPC, API, platform and logs.
+- **Logs:** structured JSON, collected by Alloy into Loki, searchable in Grafana next to the metrics.
+
+**Autoscaling under load.** `make load` runs k6 against the API. In this run, 113,534 requests (about 490 per second) finished with 0 failures and a p95 latency of 8 ms, while the autoscaler grew the API from 2 to 5 Pods:
+
+![Grafana panels during the load test: request rate, latency, and API replicas growing from 2 to 5](docs/images/autoscaling.png)
 
 Details: [`docs/09-observability.md`](docs/09-observability.md).
 
@@ -189,15 +249,8 @@ make floci-destroy && make floci-down
 | [runbooks](docs/runbooks.md)             | One runbook per alert                              |
 | [adr/](docs/adr/)                        | Architecture decision records                      |
 
-The docs are part of the code: every change that affects behavior covered by a doc updates that doc in the same commit.
-
-- Env vars → `docs/02` (config table) and `.env.example`
-- Commands and scripts → `CLAUDE.md` (Commands) and the relevant package README
-- Repo layout, schema, endpoints, ports → `docs/02`
-- Dependencies and tool versions → `docs/04`
-- Docker, Compose, Helm, Terraform → `docs/07`
-- CI workflows and jobs → `docs/08`
-- Metrics, alerts, dashboards, logs → `docs/09`
-- Phase completed → the "Current status" line in `docs/01` and the status line in this README
-
 Contributor and agent rules: [`CLAUDE.md`](CLAUDE.md).
+
+## Author
+
+Built by **Asir Shahriar Roudra**: [portfolio](https://roudra323.vercel.app/) · [GitHub](https://github.com/roudra323)

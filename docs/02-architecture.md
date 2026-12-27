@@ -68,7 +68,7 @@ gapless/
 ├── package.json  pnpm-workspace.yaml  tsconfig.base.json  tsconfig.json
 ├── vitest.config.ts  vitest.integration.config.ts  vitest.chaos.config.ts
 ├── .oxlintrc.json  .prettierrc.json  .prettierignore  lefthook.yml  commitlint.config.ts
-├── docs/                      # these documents + adr/ (+ runbooks.md, P8; postmortems/, P10)
+├── docs/                      # these documents + adr/, runbooks.md and images/ (README screenshots) (+ postmortems/, P10)
 ├── apps/
 │   ├── indexer/
 │   │   ├── src/

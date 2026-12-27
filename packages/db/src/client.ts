@@ -23,8 +23,9 @@ export type CreateDbOptions = {
   readonly applicationName?: string;
   /**
    * How long a query waits for a connection (a new one or a free one from the pool) before it
-   * fails. The `pg` default is 0, which waits forever: with an unreachable host, a request would
-   * hang. Unset keeps that default (the indexer retries on its own).
+   * fails. The `pg` default is 0, which waits forever: with an unreachable host, the
+   * caller hangs and never gets an error to retry on. Unset keeps that default, so a long-running
+   * process must set it.
    */
   readonly connectionTimeoutMillis?: number;
 };
