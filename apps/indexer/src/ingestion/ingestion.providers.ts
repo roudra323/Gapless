@@ -17,6 +17,13 @@ export const DB_HANDLE = Symbol('DB_HANDLE');
 /** The `application_name` in `pg_stat_activity`. */
 export const DB_APPLICATION_NAME = 'gapless-indexer';
 
+/**
+ * A connection attempt fails after this long, and the supervisor tries again. Without it, `pg`
+ * waits forever when the host doesn't answer: the heartbeat stops, the liveness probe restarts
+ * the Pod, and shutdown hangs too (docs/03 "Leader"). Must stay well below the 60 s liveness window.
+ */
+export const DB_CONNECT_TIMEOUT_MS = 5000;
+
 export const rpcClientProvider: FactoryProvider<PublicClient> = {
   provide: RPC_CLIENT,
   inject: [INDEXER_CONFIG, IndexerMetrics],
@@ -32,6 +39,7 @@ export const dbHandleProvider: FactoryProvider<DbHandle> = {
     createDb({
       url: config.DATABASE_URL,
       applicationName: DB_APPLICATION_NAME,
+      connectionTimeoutMillis: DB_CONNECT_TIMEOUT_MS,
       // An idle connection failed (for example, Postgres restarted). The pool replaces it, and
       // the next query that fails is retried by the loop.
       onPoolError: (err) => logger.error({ err }, 'idle database connection failed'),
